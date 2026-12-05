@@ -81,7 +81,7 @@ void compactKeyRow(QHBoxLayout &row, QLineEdit &key, QPushButton &show)
 
 void compactActionRows(QFormLayout &form)
 {
-    std::array<QPushButton *, 3> buttons{};
+    std::array<QPushButton *, 4> buttons{};
     for (int row = 0; row < form.rowCount(); ++row) {
         auto *item = form.itemAt(row, QFormLayout::FieldRole);
         auto *button = item ? qobject_cast<QPushButton *>(item->widget()) : nullptr;
@@ -94,8 +94,10 @@ void compactActionRows(QFormLayout &form)
             buttons[1] = button;
         else if (label == QStringLiteral("Test server"))
             buttons[2] = button;
+        else if (label == QStringLiteral("Reconnect"))
+            buttons[3] = button;
     }
-    if (!buttons[0] || !buttons[1] || !buttons[2])
+    if (!buttons[0] || !buttons[1] || !buttons[2] || !buttons[3])
         return;
 
     buttons[0]->setToolTip(QStringLiteral("Show connection and audio details."));
@@ -103,6 +105,7 @@ void compactActionRows(QFormLayout &form)
         ? QStringLiteral("Resume caption audio from this filter.")
         : QStringLiteral("Pause caption audio from this filter."));
     buttons[2]->setToolTip(QStringLiteral("Check whether the server is reachable. Audio keeps its current state."));
+    buttons[3]->setToolTip(QStringLiteral("Restart this filter’s connection without changing its settings. If audio is paused, use Start audio."));
 
     int row = 0;
     QFormLayout::ItemRole role;

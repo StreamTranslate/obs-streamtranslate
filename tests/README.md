@@ -22,6 +22,15 @@ one read-only HTTPS check against the public GitHub release API.
 Neither the native harness nor a successful compile proves a signed/notarized
 installer, physical-device streaming, or Windows/Linux runtime acceptance.
 
+## Manual filter reconnect
+
+Build `manual-reconnect.test.c` with the macOS libobs flags below and run it
+alongside `node tests/manual-reconnect-server.cjs`. The loopback server holds
+the first WebSocket handshake open, then requires stereo PCM after both a
+handshake retry and a reconnect of an active filter. It checks that Reconnect
+does not send Stop or replace the capture identity, and that it cannot
+override an explicit Pause. No service or account is used.
+
 `native-audio-harness.c` uses real libobs and the plugin implementation with a generated 48kHz stereo source (speech-like signal only on the right). Its compile-time test wrapper redirects the transport to localhost:8796, without changing the production TLS code. No hardware, account, provider, or user OBS profile is used.
 
 Run the StreamTranslate branch's `scripts/test-native-audio.cjs` first, then this harness. It injects a second filter with no callbacks, mute/unmute, a 28-second callback interruption and a forced server-side TCP disconnect. Results go to `/tmp/st-native-audio-results.json`; OBS log goes to stdout. Wait for the server's 115-second completion before analyzing.

@@ -107,8 +107,10 @@ struct st_filter {
 	bool user_paused; /* protected by qlock; not saved to settings */
     bool owner_paused; /* opted-in server pause, qlock */
     bool parked_socket; /* websocket service thread only */
+    bool replacing_socket; /* service thread: ignore stale close reasons during manual Reconnect */
     unsigned stop_phase; /* 0=none, 1=send intent, 2=graceful close; qlock */
     uint64_t stop_deadline_ns;
+    bool reconnect_requested; /* UI intent, consumed by the service thread; qlock */
 
 
 	/* audio conversion */
@@ -258,7 +260,7 @@ static void st_queue_push(struct st_filter *f, const unsigned char *data, size_t
 	c->next = NULL;
 
 	pthread_mutex_lock(&f->qlock);
-    if (f->user_paused || f->terminal_paused || f->conflict_paused) {
+    if (f->user_paused || f->terminal_paused || f->conflict_paused || f->reconnect_requested) {
         pthread_mutex_unlock(&f->qlock);
         free(c->buf); free(c); return;
     }
@@ -326,6 +328,7 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
 
 	switch (reason) {
 	case LWS_CALLBACK_CLIENT_ESTABLISHED:
+        if (f->replacing_socket) return -1;
 		if (f->parked_socket) break; /* parked connections do not write audio, health, or ACKs */
         if (!st_user_paused(f)) st_set_status(f, "Connected — waiting for audio");
         f->audio_started = false;
@@ -370,7 +373,9 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             lws_close_reason(wsi, LWS_CLOSE_STATUS_NORMAL, reason, sizeof(reason) - 1);
             return -1;
         }
+        bool reconnecting = f->reconnect_requested;
         pthread_mutex_unlock(&f->qlock);
+        if (reconnecting) return 0;
         if (paused) { st_queue_clear(f); return 0; }
         /* Alternate ACK/audio writes when both queues have work: neither can
          * starve the other, and the existing capture-stop check stays first. */
@@ -423,7 +428,7 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             // before Stop cannot escape after the button handler returns.
             f->cc_ack_last=false;
             pthread_mutex_lock(&f->qlock);
-            if (f->user_paused) {
+            if (f->user_paused || f->reconnect_requested) {
                 pthread_mutex_unlock(&f->qlock);
                 free(c->buf); free(c);
                 lws_callback_on_writable(wsi);
@@ -452,13 +457,15 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         pthread_mutex_lock(&f->qlock);
         f->stop_phase = 0; f->stop_deadline_ns = 0;
         pthread_mutex_unlock(&f->qlock);
-		if (!st_user_paused(f)) st_set_status(f, "Connection FAILED: %s (server: %s) - retrying",
+		if (!f->replacing_socket && !st_user_paused(f)) st_set_status(f, "Connection FAILED: %s (server: %s) - retrying",
 			      in ? (const char *)in : "unknown error", f->server);
+        f->replacing_socket = false;
 		f->connected = false;
 		f->wsi = NULL;
 		break;
 
     case LWS_CALLBACK_WS_PEER_INITIATED_CLOSE:
+        if (f->replacing_socket) break;
         if(len>=2){const unsigned char *p=in;unsigned code=(p[0]<<8)|p[1]; f->last_close_code=code;
             blog(LOG_INFO,"[streamtranslate] Server close code: %u",code);
             char reason[160]={0};size_t reason_len=len-2<sizeof(reason)-1?len-2:sizeof(reason)-1;memcpy(reason,p+2,reason_len);
@@ -507,7 +514,8 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         pthread_mutex_unlock(&f->qlock);
         st_queue_clear(f);
 		if (st_user_paused(f)) st_set_status(f, "Paused - not sending audio. Scroll down and press Start audio to resume.");
-        else if(!f->conflict_paused && !f->terminal_paused && !f->waiting_audio && !f->waiting_primary) st_set_status(f, "Disconnected from %s - reconnecting", f->server);
+        else if(!f->replacing_socket && !f->conflict_paused && !f->terminal_paused && !f->waiting_audio && !f->waiting_primary) st_set_status(f, "Disconnected from %s - reconnecting", f->server);
+        f->replacing_socket = false;
 		f->connected = false;
 		f->wsi = NULL;
 		break;
@@ -673,8 +681,23 @@ static void *st_ws_thread(void *arg)
 		pthread_mutex_lock(&f->qlock);
         if(f->waiting_audio && st_audio_can_retry(f->last_usable_audio_ns,f->retry_after_audio_ns,os_gettime_ns())) f->waiting_audio=false;
         bool waiting_audio=f->waiting_audio, user_paused=f->user_paused, parked=f->owner_paused;
+        bool reconnect=f->reconnect_requested;
         pthread_mutex_unlock(&f->qlock);
-        if (f->wsi && f->parked_socket && !parked) {
+        if (reconnect) {
+            // Also cancel a partially-open handshake and bypass its old retry delay.
+            st_queue_clear(f);
+            f->audio_started = false;
+            f->connected = false;
+            next_retry = 0;
+            if (f->wsi) {
+                f->replacing_socket = true;
+                lws_set_timeout(f->wsi, PENDING_TIMEOUT_CLOSE_SEND, LWS_TO_KILL_ASYNC);
+            }
+            pthread_mutex_lock(&f->qlock);
+            f->reconnect_requested = false;
+            pthread_mutex_unlock(&f->qlock);
+        }
+        if (!reconnect && f->wsi && f->parked_socket && !parked) {
             lws_set_timeout(f->wsi, PENDING_TIMEOUT_CLOSE_SEND, LWS_TO_KILL_ASYNC);
         } else if (!f->wsi && (parked || (!f->conflict_paused && !user_paused && !f->terminal_paused && !waiting_audio && !f->resampler_dirty))) {
 			uint64_t now = os_gettime_ns();
@@ -944,6 +967,7 @@ static bool st_stop_clicked(obs_properties_t *props, obs_property_t *prop, void 
     bool was_paused = f->user_paused;
     f->owner_paused = false;
     f->user_paused = true;
+    f->reconnect_requested = false;
     if (!was_paused) {
         f->stop_phase = 1;
         f->stop_deadline_ns = os_gettime_ns() + 2000000000ULL;
@@ -956,33 +980,33 @@ static bool st_stop_clicked(obs_properties_t *props, obs_property_t *prop, void 
 	return false;
 }
 
-static bool st_reconnect_clicked(obs_properties_t *props, obs_property_t *prop, void *data)
+static void st_request_reconnect(struct st_filter *f, bool resume)
 {
-	struct st_filter *f = data;
-	(void)props;
-	(void)prop;
-	if (!f)
-		return false;
+    if (!f || !f->plugin_key[0]) return;
     pthread_mutex_lock(&f->qlock);
+    if ((f->user_paused && !resume) || f->reconnect_requested) {
+        pthread_mutex_unlock(&f->qlock);
+        return;
+    }
     if(f->user_paused || f->conflict_paused || f->terminal_paused){
         char *capture_uuid=os_generate_uuid();
         snprintf(f->capture_id,sizeof(f->capture_id),"%s",capture_uuid);bfree(capture_uuid);
     }
-    pthread_mutex_unlock(&f->qlock);
-	pthread_mutex_lock(&f->qlock);f->conflict_paused=false;
-    f->terminal_paused=false;pthread_mutex_unlock(&f->qlock);
-    f->last_close_code=0;f->waiting_primary=false;
-    pthread_mutex_lock(&f->qlock);f->waiting_audio=false;pthread_mutex_unlock(&f->qlock);
-    pthread_mutex_lock(&f->qlock);
+    f->conflict_paused=false; f->terminal_paused=false; f->waiting_audio=false;
+    f->last_close_code=0; f->waiting_primary=false;
     f->owner_paused=false; f->user_paused=false; f->stop_phase=0; f->stop_deadline_ns=0;
+    f->reconnect_requested=true;
     pthread_mutex_unlock(&f->qlock);
-	st_set_status(f, "Reconnecting ...");
-	if (f->wsi) {
-		lws_set_timeout(f->wsi, PENDING_TIMEOUT_CLOSE_SEND, LWS_TO_KILL_ASYNC);
-	}
-	if (f->lws_ctx)
-		lws_cancel_service(f->lws_ctx);
-	return false;
+    st_set_status(f, "Reconnecting ...");
+    if (f->lws_ctx) lws_cancel_service(f->lws_ctx);
+}
+
+static bool st_reconnect_clicked(obs_properties_t *props, obs_property_t *prop, void *data)
+{
+    (void)props;
+    (void)prop;
+    st_request_reconnect(data, false);
+    return false;
 }
 
 #if defined(__APPLE__) && !defined(ST_OBS_COMPACT_UI)
@@ -1052,7 +1076,9 @@ static bool st_audio_toggle_clicked(obs_properties_t *props, obs_property_t *pro
     pthread_mutex_lock(&f->qlock);
     bool paused = f->user_paused || f->terminal_paused || f->conflict_paused;
     pthread_mutex_unlock(&f->qlock);
-    return paused ? st_reconnect_clicked(props, prop, data) : st_stop_clicked(props, prop, data);
+    if (!paused) return st_stop_clicked(props, prop, data);
+    st_request_reconnect(f, true);
+    return false;
 }
 
 static void st_diagnostic_text(struct st_filter *f, char *out, size_t size)
@@ -1155,10 +1181,11 @@ static obs_properties_t *st_get_properties(void *data)
 
     bool paused = false;
     char test_result[320] = "";
-    bool testing = false;
+    bool testing = false, reconnect_enabled = false;
     if (f) {
         pthread_mutex_lock(&f->qlock);
         paused = f->user_paused || f->terminal_paused || f->conflict_paused;
+        reconnect_enabled = f->plugin_key[0] && !f->user_paused;
         testing = f->test_busy;
         if (f->test_result[0]) snprintf(test_result, sizeof(test_result), "%s", f->test_result);
         pthread_mutex_unlock(&f->qlock);
@@ -1169,6 +1196,10 @@ static obs_properties_t *st_get_properties(void *data)
         st_test_connection_clicked, f);
     obs_property_set_enabled(test, f && !testing);
     obs_property_set_long_description(test, "Checks whether your server is reachable.");
+    obs_property_t *reconnect = obs_properties_add_button2(props, "reconnect", "Reconnect",
+        st_reconnect_clicked, f);
+    obs_property_set_enabled(reconnect, reconnect_enabled);
+    obs_property_set_long_description(reconnect, "Restarts this filter’s connection without changing your settings. If audio is paused, use Start audio.");
 
     if (test_result[0])
         obs_properties_add_text(props, "connection_test_result", test_result, OBS_TEXT_INFO);
