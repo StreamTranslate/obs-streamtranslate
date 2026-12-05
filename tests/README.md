@@ -98,3 +98,17 @@ HTTPS, never follow redirects, and have no test URL override.
 
 The update-server fixture's new/equal/older tags are0.1.14/0.1.13/0.1.12 to match
 current release0.1.13; these are test metadata, not a published version bump.
+
+## Website Stop and Resume candidate (0.1.20)
+
+Only the staging backend opts in to this flow. After a website Stop, stopped
+filters connect to the server in a control-only state and send no PCM. A
+verified room owner can resume only once the filters that stopped are ready.
+Older servers and older filters retain the manual **Start audio** fallback.
+The stopped filter's status tells the user to scroll down to Start audio.
+
+Build `owner-resume.test.c` with the headless macOS libobs flags above. Run
+`ST_SERVER_ROOT=/absolute/path/to/StreamTranslate node tests/owner-resume-server.cjs`
+alongside the test. The loopback fixture uses two real filters, asserts no
+data from parked sockets, and requires fresh PCM from both after Resume.
+No Twitch stream or audio provider is called.

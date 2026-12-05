@@ -39,7 +39,7 @@ OBS_DECLARE_MODULE()
 #include "retry-policy.h"
 #include "ca-path.h"
 #define ST_PLUGIN_VERSION "two-speaker-native-cc-v1"
-#define ST_RELEASE_VERSION "0.1.19"
+#define ST_RELEASE_VERSION "0.1.20"
 #include "native-cc.h"
 #ifdef _WIN32
 #define ST_PLATFORM "windows"
@@ -105,6 +105,8 @@ struct st_filter {
 	bool terminal_paused, waiting_audio, waiting_primary;
 	uint64_t retry_after_audio_ns, last_usable_audio_ns;
 	bool user_paused; /* protected by qlock; not saved to settings */
+    bool owner_paused; /* opted-in server pause, qlock */
+    bool parked_socket; /* websocket service thread only */
     unsigned stop_phase; /* 0=none, 1=send intent, 2=graceful close; qlock */
     uint64_t stop_deadline_ns;
 
@@ -324,7 +326,8 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
 
 	switch (reason) {
 	case LWS_CALLBACK_CLIENT_ESTABLISHED:
-		if (!st_user_paused(f)) st_set_status(f, "Connected — waiting for audio");
+		if (f->parked_socket) break; /* parked connections do not write audio, health, or ACKs */
+        if (!st_user_paused(f)) st_set_status(f, "Connected — waiting for audio");
         f->audio_started = false;
         f->waiting_primary = false;
 		f->connected = true;
@@ -337,11 +340,13 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_CLIENT_RECEIVE: {
+        if (f->parked_socket) break;
         const char *message=st_cc_fragment(&f->cc_fragments,in,len,lws_is_first_fragment(wsi),lws_is_final_fragment(wsi)&&!lws_remaining_packet_payload(wsi),lws_frame_is_binary(wsi));
         if(message)st_cc_receive(f,message);
         break;
     }
 	case LWS_CALLBACK_CLIENT_WRITEABLE: {
+        if (f->parked_socket) break;
         // Stop has priority over health/PCM. All socket operations stay on this
         // service thread; the UI only marks intent and cancels the service wait.
         pthread_mutex_lock(&f->qlock);
@@ -458,9 +463,23 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             blog(LOG_INFO,"[streamtranslate] Server close code: %u",code);
             char reason[160]={0};size_t reason_len=len-2<sizeof(reason)-1?len-2:sizeof(reason)-1;memcpy(reason,p+2,reason_len);
             /* Control Stop has the same pause semantics as this filter's Stop button. */
-            if (code == 4001 && !strcmp(reason, "stopped_by_owner")) {
+            if (f->parked_socket) {
+                pthread_mutex_lock(&f->qlock);
+                if (f->owner_paused && code == 4100 &&
+                    (!strcmp(reason, "obs_resume_by_owner") || !strcmp(reason, "obs_pause_unavailable"))) {
+                    f->owner_paused = false;
+                    // Expiry or rejection does NOT restart capture.
+                    if (!strcmp(reason, "obs_resume_by_owner")) f->user_paused = false;
+                } else if (code == 4403) {
+                    f->owner_paused = false; /* e.g. key regenerated while paused */
+                }
+                pthread_mutex_unlock(&f->qlock);
+                break;
+            }
+            if (code == 4001 && (!strcmp(reason, "stopped_by_owner") || !strcmp(reason, "obs_paused_by_owner"))) {
                 pthread_mutex_lock(&f->qlock);
                 f->user_paused = true;
+                f->owner_paused = !strcmp(reason, "obs_paused_by_owner");
                 pthread_mutex_unlock(&f->qlock);
                 break;
             }
@@ -487,7 +506,7 @@ static int st_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         f->stop_phase = 0; f->stop_deadline_ns = 0;
         pthread_mutex_unlock(&f->qlock);
         st_queue_clear(f);
-		if (st_user_paused(f)) st_set_status(f, "Paused - not sending audio. Press Start audio to resume.");
+		if (st_user_paused(f)) st_set_status(f, "Paused - not sending audio. Scroll down and press Start audio to resume.");
         else if(!f->conflict_paused && !f->terminal_paused && !f->waiting_audio && !f->waiting_primary) st_set_status(f, "Disconnected from %s - reconnecting", f->server);
 		f->connected = false;
 		f->wsi = NULL;
@@ -504,7 +523,7 @@ static const struct lws_protocols st_protocols[] = {
 	LWS_PROTOCOL_LIST_TERM,
 };
 
-static void st_connect(struct st_filter *f)
+static void st_connect(struct st_filter *f, bool parked)
 {
 	if (!f->lws_ctx || f->wsi)
 		return;
@@ -515,12 +534,13 @@ static void st_connect(struct st_filter *f)
 
 	char path[768], capture_id[48];
     pthread_mutex_lock(&f->qlock);snprintf(capture_id,sizeof(capture_id),"%s",f->capture_id);pthread_mutex_unlock(&f->qlock);
-	snprintf(path, sizeof(path), "/audio?pluginKey=%s&rate=%u&tabId=%s&captureId=%s&transportVersion=%s&cfgSpeakers=%d%s%s%s",
+	snprintf(path, sizeof(path), "/audio?pluginKey=%s&rate=%u&tabId=%s&captureId=%s&transportVersion=%s&cfgSpeakers=%d%s%s%s&obsResume=1%s",
          f->plugin_key, f->sample_rate,f->filter_id,capture_id,ST_PLUGIN_VERSION,
          f->two_speakers ? 2 : 1,
          f->sending_stereo ? "&channels=2&cfgInput=receiver" : "&cfgInput=separate",
          f->speaker == 1 ? "&speaker=1" : "",
-         f->native_twitch_cc && f->speaker==0 ? "&native_cc=1&native_cc_interim=1" : "");
+         f->native_twitch_cc && f->speaker==0 ? "&native_cc=1&native_cc_interim=1" : "",
+         parked ? "&obsPark=1" : "");
     pthread_mutex_lock(&f->qlock);f->reconnects++;pthread_mutex_unlock(&f->qlock);
 
 	struct lws_client_connect_info ci;
@@ -535,9 +555,10 @@ static void st_connect(struct st_filter *f)
 	ci.protocol = NULL; /* server doesn't negotiate a subprotocol */
 	ci.local_protocol_name = "st-audio";
 
-	st_set_status(f, "Connecting…");
+    f->parked_socket = parked;
+    if (!parked) st_set_status(f, "Connecting…");
 	f->wsi = lws_client_connect_via_info(&ci);
-	if (!f->wsi)
+	if (!f->wsi && !parked)
 		st_set_status(f, "Could not start connection to %s - check the Server field", f->server);
 }
 
@@ -651,12 +672,14 @@ static void *st_ws_thread(void *arg)
 		st_health_snapshot(f);
 		pthread_mutex_lock(&f->qlock);
         if(f->waiting_audio && st_audio_can_retry(f->last_usable_audio_ns,f->retry_after_audio_ns,os_gettime_ns())) f->waiting_audio=false;
-        bool waiting_audio=f->waiting_audio;
+        bool waiting_audio=f->waiting_audio, user_paused=f->user_paused, parked=f->owner_paused;
         pthread_mutex_unlock(&f->qlock);
-        if (!f->wsi && !f->conflict_paused && !st_user_paused(f) && !f->terminal_paused && !waiting_audio && !f->resampler_dirty) {
+        if (f->wsi && f->parked_socket && !parked) {
+            lws_set_timeout(f->wsi, PENDING_TIMEOUT_CLOSE_SEND, LWS_TO_KILL_ASYNC);
+        } else if (!f->wsi && (parked || (!f->conflict_paused && !user_paused && !f->terminal_paused && !waiting_audio && !f->resampler_dirty))) {
 			uint64_t now = os_gettime_ns();
 			if (now >= next_retry) {
-				st_connect(f);
+				st_connect(f, parked);
 				next_retry = now + 3000000000ULL; /* 3s backoff */
 			}
 		}
@@ -919,6 +942,7 @@ static bool st_stop_clicked(obs_properties_t *props, obs_property_t *prop, void 
 		return false;
 	pthread_mutex_lock(&f->qlock);
     bool was_paused = f->user_paused;
+    f->owner_paused = false;
     f->user_paused = true;
     if (!was_paused) {
         f->stop_phase = 1;
@@ -926,7 +950,7 @@ static bool st_stop_clicked(obs_properties_t *props, obs_property_t *prop, void 
     }
     pthread_mutex_unlock(&f->qlock);
     st_queue_clear(f);
-    st_set_status(f, "Paused - not sending audio. Press Start audio to resume.");
+    st_set_status(f, "Paused - not sending audio. Scroll down and press Start audio to resume.");
 	if (f->lws_ctx)
 		lws_cancel_service(f->lws_ctx);
 	return false;
@@ -950,7 +974,7 @@ static bool st_reconnect_clicked(obs_properties_t *props, obs_property_t *prop, 
     f->last_close_code=0;f->waiting_primary=false;
     pthread_mutex_lock(&f->qlock);f->waiting_audio=false;pthread_mutex_unlock(&f->qlock);
     pthread_mutex_lock(&f->qlock);
-    f->user_paused=false; f->stop_phase=0; f->stop_deadline_ns=0;
+    f->owner_paused=false; f->user_paused=false; f->stop_phase=0; f->stop_deadline_ns=0;
     pthread_mutex_unlock(&f->qlock);
 	st_set_status(f, "Reconnecting ...");
 	if (f->wsi) {
