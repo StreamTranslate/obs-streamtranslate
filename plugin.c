@@ -330,6 +330,11 @@ static void st_connect(struct st_filter *f)
 		return;
 	}
 
+	if (!f->server[0]) {
+		st_set_status(f, "Enter your test server hostname in the Server field");
+		return;
+	}
+
 	char path[512];
 	snprintf(path, sizeof(path), "/audio?pluginKey=%s&rate=%u&tabId=%s&transportVersion=%s%s%s",
          f->plugin_key, f->sample_rate,f->filter_id,ST_PLUGIN_VERSION,
@@ -741,7 +746,7 @@ static obs_properties_t *st_get_properties(void *data)
 
 static void st_get_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_string(settings, "server", "streamtranslate-staging.up.railway.app");
+	obs_data_set_default_string(settings, "server", "");
 	obs_data_set_default_string(settings, "plugin_key", "");
 	obs_data_set_default_int(settings, "mic_mode", 0);
 }

@@ -60,7 +60,8 @@ Everything after that you do yourself from your OBS remote.
 ## Setup
 
 1. Right-click your audio source → **Filters** → **+** → **StreamTranslate**
-2. Paste your **Plugin Key** (generate it on your StreamTranslate control page
+2. For a build from this test branch, enter the hostname supplied by your test coordinator in **Server**.
+   Paste your **Plugin Key** (generate it on your StreamTranslate control page
    under *Cloud OBS / IRL Mode*)
 3. Add your overlay URL as a **Browser Source** to display the captions
 
