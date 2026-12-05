@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-: "${ST_OBS_HEADERS:=/Users/yousufsulaimaan/st-obs-reliability/obs-headers/libobs}"
-: "${ST_OBS_GENERATED:=/Users/yousufsulaimaan/st-obs-reliability/genhdr}"
+: "${ST_OBS_HEADERS:=$PWD/obs-headers/libobs}"
+: "${ST_OBS_GENERATED:=$PWD/genhdr}"
 : "${ST_OBS_FRAMEWORKS:=/Applications/OBS.app/Contents/Frameworks}"
 mkdir -p build-local
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g tests/native-cc-protocol.test.c -o build-local/native-cc-protocol-test
