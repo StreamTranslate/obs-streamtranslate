@@ -26,6 +26,12 @@ installer, physical-device streaming, or Windows/Linux runtime acceptance.
 
 Run the StreamTranslate branch's `scripts/test-native-audio.cjs` first, then this harness. It injects a second filter with no callbacks, mute/unmute, a 28-second callback interruption and a forced server-side TCP disconnect. Results go to `/tmp/st-native-audio-results.json`; OBS log goes to stdout. Wait for the server's 115-second completion before analyzing.
 
+For `run-compact-local.sh` and `run-native-cc.sh`, put the OBS headers in
+`obs-headers/libobs` and the generated `obsconfig.h` in `genhdr` under the
+repository root, or set `ST_OBS_HEADERS` and `ST_OBS_GENERATED` to their
+directories. The compact tests use the Node `ws` package. Install it locally
+or set `WS_MODULE` to its absolute module path.
+
 Build on macOS with official OBS headers matching the installed OBS app, generated obsconfig.h, and Homebrew libwebsockets/pkg-config/simde:
 
 ```sh
